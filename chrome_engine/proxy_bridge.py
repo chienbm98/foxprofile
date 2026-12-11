@@ -7,6 +7,11 @@ opens every connection through the real upstream proxy with its credentials.
 
 Target hostnames are always passed to the upstream (HTTP CONNECT or SOCKS5
 domain addressing), never resolved here, so DNS does not leak past the proxy.
+
+Because Chromium cannot send a password to the bridge, any program on the
+machine could otherwise route its traffic through the profile's proxy while the
+profile is open. PeerGuard closes that: a connection is served only when its
+client socket belongs to this process or one of its descendants (the browser).
 """
 
 from __future__ import annotations
@@ -15,6 +20,8 @@ import asyncio
 import base64
 import contextlib
 import ipaddress
+import os
+import socket
 import ssl
 from collections import deque
 from dataclasses import dataclass
@@ -24,6 +31,63 @@ _HEAD_LIMIT = 64 * 1024
 _BUFFER = 64 * 1024
 CONNECT_TIMEOUT = 20.0
 _HOP_HEADERS = {"proxy-authorization", "proxy-connection", "connection", "keep-alive"}
+
+
+class PeerGuard:
+    """Tells whether a loopback client is this process or one it started.
+
+    The bridge's clients are Chromium's network service and its siblings, all
+    descendants of the process that launched the browser (the runner, through
+    Playwright). A TCP peer is identified by its local port: it is the client's
+    if a socket with that local address appears in the connection table of an
+    allowed process. psutil provides that table on Windows, macOS and Linux
+    without administrator rights for processes of the same user.
+    """
+
+    def __init__(self, root_pid: int | None = None) -> None:
+        self.root_pid = root_pid or os.getpid()
+        self._last: int | None = None  # the process that owned the previous client
+
+    def _processes(self) -> list:
+        import psutil
+
+        root = psutil.Process(self.root_pid)
+        processes = [root, *root.children(recursive=True)]
+        if self._last is not None:  # the network service opens nearly every connection
+            processes.sort(key=lambda p: p.pid != self._last)
+        return processes
+
+    def owns(self, peer: tuple[str, int]) -> bool:
+        """True when `peer` (host, port of the client socket) belongs to an allowed process."""
+        import psutil
+
+        for process in self._processes():
+            try:
+                table = getattr(process, "net_connections", None) or process.connections
+                for conn in table(kind="tcp"):
+                    if conn.laddr and (conn.laddr.ip, conn.laddr.port) == (peer[0], peer[1]):
+                        self._last = process.pid
+                        return True
+            except (psutil.NoSuchProcess, psutil.ZombieProcess):
+                continue
+            except psutil.AccessDenied:
+                # Not our process to read; a client we cannot read is not let in.
+                continue
+        return False
+
+    def self_test(self, host: str = "127.0.0.1") -> str | None:
+        """None if the guard recognises a connection this process opens, else why not."""
+        try:
+            with socket.socket() as server:
+                server.bind((host, 0))
+                server.listen(1)
+                with socket.create_connection(server.getsockname()[:2], timeout=5) as client:
+                    server.accept()[0].close()
+                    if self.owns(client.getsockname()[:2]):
+                        return None
+            return "the process list does not show this process's own connection"
+        except Exception as e:
+            return f"{type(e).__name__}: {e}"
 
 
 class UpstreamError(Exception):
@@ -252,11 +316,18 @@ def _rewrite_request(head: bytes, origin_form: bool, auth: str | None) -> bytes:
 class ProxyBridge:
     """Loopback HTTP proxy forwarding through an authenticated upstream proxy."""
 
-    def __init__(self, upstream: Upstream, host: str = "127.0.0.1") -> None:
+    def __init__(
+        self, upstream: Upstream, host: str = "127.0.0.1", guard: PeerGuard | None = None
+    ) -> None:
         self.upstream = upstream
         self.host = host
         self.port = 0
         self.connections = 0
+        self.rejected = 0
+        self.guard = guard
+        # Why the guard was switched off at start-up (it could not recognise its
+        # own connection), or None.
+        self.guard_error: str | None = None
         self.errors: deque[str] = deque(maxlen=20)
         self._server: asyncio.base_events.Server | None = None
         self._clients: set[asyncio.Task] = set()
@@ -268,6 +339,11 @@ class ProxyBridge:
     async def start(self) -> ProxyBridge:
         self._server = await asyncio.start_server(self._accept, self.host, 0, limit=_HEAD_LIMIT)
         self.port = self._server.sockets[0].getsockname()[1]
+        if self.guard is not None:
+            loop = asyncio.get_running_loop()
+            self.guard_error = await loop.run_in_executor(None, self.guard.self_test, self.host)
+            if self.guard_error:
+                self.guard = None
         return self
 
     async def stop(self) -> None:
@@ -301,7 +377,20 @@ class ProxyBridge:
             if task:
                 self._clients.discard(task)
 
+    async def _allowed(self, writer: asyncio.StreamWriter) -> bool:
+        if self.guard is None:
+            return True
+        peer = writer.get_extra_info("peername")
+        loop = asyncio.get_running_loop()
+        if peer and await loop.run_in_executor(None, self.guard.owns, (peer[0], peer[1])):
+            return True
+        self.rejected += 1
+        self.errors.append(f"rejected a connection from another process (port {peer and peer[1]})")
+        return False
+
     async def _handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        if not await self._allowed(writer):
+            return  # closed without an answer: this is not the browser's proxy to use
         try:
             head = await _read_head(reader)
         except (asyncio.IncompleteReadError, ConnectionError):

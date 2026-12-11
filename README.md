@@ -176,15 +176,18 @@ There is deliberately **no** delete tool, so an agent cannot wipe an account's c
 
 Besides Camoufox (Firefox), a profile can run on the **Chrome** engine: a Chromium build with fingerprint spoofing patched in C++ ([fingerprint-chromium](https://github.com/adryfish/fingerprint-chromium), BSD-3 license). Pick it in **Engine** when creating a profile; it cannot be changed afterwards. The browser build (~140-190 MB depending on the OS, fetched from fingerprint-chromium's GitHub releases and verified by SHA-256) is downloaded in the background as soon as the first Chrome profile is created, or on launch if it is still missing; progress shows in the log. To fetch it ahead of time: `python -m chrome_engine fetch`.
 
-Pick the OS of the machine running FoxProfile: a persona of another OS leaks the machine's fonts, and a Linux persona on Windows/macOS is refused because WebGL reveals the real GPU. Supported: Windows x64, macOS Apple Silicon, Linux x64 (fewer tests on real hardware so far). Details and test results (in Vietnamese): [chrome_engine/README.md](chrome_engine/README.md).
+Pick the OS of the machine running FoxProfile: a persona of another OS leaks the machine's fonts, speech voices and GPU details, and a Linux persona on Windows/macOS is refused because WebGL reveals the real GPU. **On a Mac, use only macOS personas:** a Windows persona there is scored as a virtual machine / rare device by fingerprint.com. Supported: Windows x64, macOS Apple Silicon, Linux x64 (fewer tests on real hardware so far). Details and test results (in Vietnamese): [chrome_engine/README.md](chrome_engine/README.md).
 
-Known limitations:
+Known limitations (the full list, with measurements, is in [chrome_engine/README.md](chrome_engine/README.md)):
 
-- **Fonts come from the machine.** A persona of another OS shows the machine's fonts, which is why it should use the machine's OS. A macOS host also gives a Windows persona 0px overlay scrollbars.
-- **A visible window reports the real monitor size.** fingerprint-chromium 148 ignores its screen-size switches, so profiles on one machine share that screen size; hidden (headless) browsers report 1920x1080.
+- **Fonts, speech voices and GPU details come from the machine.** A persona of another OS shows them (the font list, 190 macOS voices, WebGPU `apple`/`metal-3`, WebGL limits), which is why it should use the machine's OS. A macOS host also gives a Windows persona 0px overlay scrollbars.
+- **Profiles that share an IP can be linked.** About a dozen values come straight from the machine and are identical across profiles (WebGL limits, WebGPU, speech voices, audio hardware, battery, the monitor when a window is visible). In a test, fingerprint.com's demo gave two profiles with different seeds the same Visitor ID when they shared one IP. **Give each profile its own proxy.**
+- **Canvas `measureText()` returns about 0 px** in the fingerprint-chromium build (a bug in the fork; CreepJS shows it, and pages that lay out canvas text render wrongly). `python -m chrome_engine probe` reports these limits as warnings.
+- **A visible window reports the real monitor.** fingerprint-chromium 148 ignores its screen-size switches when a window is shown, so profiles on one machine share that screen size (a macOS persona still reports a pixel ratio of 2). Hidden (headless) macOS personas get their own MacBook-like screen; other personas report 1920x1080.
 - **No Widevine.** The build is based on ungoogled-chromium, so DRM video (streaming services) does not play, and a page can check for it.
 - **It trails the current Chrome by a few versions.** FoxProfile pins fingerprint-chromium 148 because 150 crashes when a page draws emoji on a canvas.
 - **WebRTC behind a proxy sends no UDP at all**, the same policy as the WebRTC Leak Prevent extension: no address leaks, but WebRTC calls only work through a TURN server over TCP.
+- **The proxy bridge is open to the browser only, not hardened.** Chromium cannot send a password to the loopback bridge, so it accepts only connections opened by FoxProfile's runner or its child processes (the browser). That keeps other programs from borrowing a running profile's proxy; it is not a security boundary against code running as the same user.
 
 ## Cookies and fingerprints
 

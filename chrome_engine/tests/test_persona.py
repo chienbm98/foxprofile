@@ -163,3 +163,85 @@ def test_invalid_saved_values_are_regenerated(tmp_path):
 )
 def test_compatibility(host, platform, level):
     assert personas.compatibility(host, platform)[0] == level
+
+
+# --- screen ---------------------------------------------------------------------
+
+
+def test_macos_persona_carries_a_retina_screen():
+    p = personas.generate("macos", seed=77)
+    assert (p.screen_width, p.screen_height) in {(w, h) for (w, h, _), _ in personas._MAC_DISPLAYS}
+    assert p.device_scale_factor == 2
+    assert p.display == personas.Display(p.screen_width, p.screen_height, p.screen_top_inset, 2)
+
+
+@pytest.mark.parametrize("platform", ["windows", "linux"])
+def test_other_personas_keep_the_engines_default_screen(platform):
+    p = personas.generate(platform, seed=77)
+    assert p.screen_width is None and p.display is None
+
+
+def test_screens_differ_between_macos_profiles():
+    screens = {personas.generate("macos", seed=s).display for s in range(1, 300)}
+    assert len(screens) >= 5
+
+
+def test_adding_the_screen_does_not_change_the_other_values():
+    """Version and cores come from the same draw as before: a seed keeps its device."""
+    expected = {
+        # values generate() returned before the screen fields existed
+        12345: ("26.0.1", 14),
+        1: ("15.6.1", 8),
+    }
+    for seed, (version, cores) in expected.items():
+        p = personas.generate("macos", seed=seed)
+        assert (p.platform_version, p.hardware_concurrency) == (version, cores)
+
+
+def test_persona_saved_before_the_screen_fields_loads_and_gets_the_seeds_screen(tmp_path):
+    old = {
+        "seed": 4242,
+        "platform": "macos",
+        "platform_version": "15.6.1",
+        "brand": "Chrome",
+        "hardware_concurrency": 10,
+        "timezone": None,
+        "locale": None,
+    }
+    personas.persona_path(tmp_path).write_text(json.dumps(old), encoding="utf-8")
+    loaded = personas.load(tmp_path)
+    assert loaded is not None and loaded.screen_width is None
+    assert loaded.display == personas.mac_display(4242)
+    # Loading and saving again does not write a different device.
+    again = personas.load_or_create(tmp_path, "macos")
+    assert (again.seed, again.hardware_concurrency) == (4242, 10)
+    assert again.display == loaded.display
+
+
+def test_new_persona_screen_round_trips_through_the_file(tmp_path):
+    p = personas.generate("macos", seed=9)
+    personas.save(tmp_path, p)
+    assert personas.load(tmp_path) == p
+
+
+def test_explicit_screen_wins_over_the_seeds():
+    p = personas.generate("macos", seed=9)
+    p = Persona(
+        **{**p.to_json(), "screen_width": 1280, "screen_height": 800, "screen_top_inset": 25}
+    )
+    assert p.display == personas.Display(1280, 800, 25, 2)
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"screen_width": 1440},  # height missing
+        {"screen_width": 100, "screen_height": 100},
+        {"screen_width": 1440, "screen_height": 900, "screen_top_inset": 500},
+        {"screen_width": 1440, "screen_height": 900, "device_scale_factor": 0.5},
+        {"screen_width": "wide", "screen_height": 900},
+    ],
+)
+def test_invalid_screens_are_rejected(changes):
+    with pytest.raises(PersonaError):
+        Persona(seed=1, platform="macos", platform_version="15.6.1", **changes)
