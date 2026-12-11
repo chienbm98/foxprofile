@@ -30,7 +30,8 @@ from typing import Any
 from . import fetch
 from . import persona as personas
 from .geo import ExitGeo, lookup, remembered_locale
-from .proxy_bridge import ProxyBridge, Upstream
+from .persona import WINDOWS_TASKBAR
+from .proxy_bridge import PeerGuard, ProxyBridge, Upstream
 from .release import host_os
 
 # Playwright defaults a page can observe, or that make the browser behave
@@ -51,10 +52,133 @@ IGNORED_DEFAULT_ARGS = (
     "--hide-scrollbars",
     "--disable-sync",
     "--no-sandbox",
+    # macOS only. Headless gets a bare --use-angle (an empty backend: no GPU, so
+    # no WebGL/WebGPU and canvas drawn in software), and every macOS launch gets
+    # zoom-for-dsf off, which real Chrome does not and which moves screenX/Y.
+    "--use-angle",
+    "--enable-use-zoom-for-dsf=false",
 )
 HEADLESS_SCREEN = (1920, 1080)
+# ANGLE backend per host OS for headless, where Playwright would leave the GPU off.
+# Only macOS is known to need it; Windows (d3d11) and Linux pick their own.
+HEADLESS_ANGLE = {"macos": "metal"}
 
-_FEATURES_BLOCK = re.compile(r"disabledFeatures = \[(.*?)\]\.filter\(Boolean\)", re.S)
+_FEATURES_ASSIGN = re.compile(
+    r"\bdisabledFeatures\s*=\s*(?:\(\s*\w*\s*\)\s*=>\s*|function\s*\(\s*\w*\s*\)\s*\{\s*return\s*)?\["
+)
+# The switch is built as "--disable-features=" + disabledFeatures[(...)].join(",").
+_FEATURES_JOIN = re.compile(
+    r"""["']--disable-features=["']\s*\+\s*disabledFeatures\s*(?:\([^)]*\))?\s*\.join\(\s*["'],["']\s*\)"""
+)
+_STRING = re.compile(r'"([^"\\]*)"|\'([^\'\\]*)\'')
+_FEATURE_NAME = re.compile(r"^[A-Za-z0-9_]+$")
+# Playwright keeps its chromium switches in a few places across versions: a
+# module of its own (<= 1.5x) or bundled into coreBundle.js (newer).
+_DRIVER_SOURCES = (
+    ("coreBundle.js",),
+    ("server", "chromium", "chromiumSwitches.js"),
+)
+
+
+def _array_body(text: str, start: int) -> str | None:
+    """The comment-free text between the `[` before `start` and its matching `]`."""
+    out: list[str] = []
+    depth, i, n = 1, start, len(text)
+    while i < n:
+        c = text[i]
+        if c in "\"'`":
+            j = i + 1
+            while j < n and text[j] != c:
+                j += 2 if text[j] == "\\" else 1
+            out.append(text[i : j + 1])
+            i = j + 1
+            continue
+        if text.startswith("//", i):
+            j = text.find("\n", i)
+            i = n if j < 0 else j
+            continue
+        if text.startswith("/*", i):
+            j = text.find("*/", i + 2)
+            i = n if j < 0 else j + 2
+            continue
+        if c == "[":
+            depth += 1
+        elif c == "]":
+            depth -= 1
+            if depth == 0:
+                return "".join(out)
+        out.append(c)
+        i += 1
+    return None
+
+
+def _split_top_level(body: str) -> list[str]:
+    parts: list[str] = []
+    depth, last, i, n = 0, 0, 0, len(body)
+    while i < n:
+        c = body[i]
+        if c in "\"'`":
+            j = i + 1
+            while j < n and body[j] != c:
+                j += 2 if body[j] == "\\" else 1
+            i = j
+        elif c in "([{":
+            depth += 1
+        elif c in ")]}":
+            depth -= 1
+        elif c == "," and depth == 0:
+            parts.append(body[last:i])
+            last = i + 1
+        i += 1
+    parts.append(body[last:])
+    return [p.strip() for p in parts if p.strip()]
+
+
+def parse_disabled_features(source: str) -> str | None:
+    """Playwright's `--disable-features=...` switch, read from its driver source.
+
+    Handles the list as a plain array, as `(assistantMode) => [...]`, with or
+    without `.filter(Boolean)`, and entries such as `assistantMode ? "X" : ""`
+    (Playwright's default launch is the false branch). None when the source is
+    not in a shape this understands or an entry depends on the environment:
+    the caller must then not pretend the switch was removed.
+    """
+    if not _FEATURES_JOIN.search(source):
+        return None
+    assign = _FEATURES_ASSIGN.search(source)
+    if not assign:
+        return None
+    body = _array_body(source, assign.end())
+    if body is None:
+        return None
+    names: list[str] = []
+    for entry in _split_top_level(body):
+        if "process.env" in entry:
+            return None
+        if "?" in entry:
+            # `cond ? A : B`: cond is a launch option that is falsy for us.
+            _, _, rest = entry.partition("?")
+            _, _, entry = rest.rpartition(":")
+            entry = entry.strip()
+        literal = _STRING.fullmatch(entry)
+        if not literal:
+            return None
+        name = literal.group(1) if literal.group(1) is not None else literal.group(2)
+        if name:
+            if not _FEATURE_NAME.match(name):
+                return None
+            names.append(name)
+    if not names:
+        return None
+    return "--disable-features=" + ",".join(names)
+
+
+def _driver_lib() -> Path:
+    from playwright._impl._driver import compute_driver_executable
+
+    driver = compute_driver_executable()
+    cli = Path(driver[-1] if isinstance(driver, tuple) else driver)
+    return cli.parent / "lib"
 
 
 @functools.lru_cache(maxsize=1)
@@ -62,26 +186,22 @@ def playwright_disabled_features_arg() -> str | None:
     """Playwright's own --disable-features switch, exactly as it passes it.
 
     It turns off third-party storage partitioning, HTTPS upgrades, paint
-    holding and more, and ignore_default_args only drops exact matches, so the
-    string is read from the installed Playwright driver. None when it cannot be
-    reproduced; test_browser.py::test_automation_switches_are_gone notices.
+    holding and more, and fingerprint.com calls the result "bad bot
+    (chromium_automation)". ignore_default_args only drops exact matches, so
+    the string is read from the installed Playwright driver. None when it
+    cannot be reproduced; the engine then overrides the switch instead (see
+    ChromeEngine._ignored_default_args), and test_engine_unit.py parses the
+    installed driver so CI fails when Playwright changes its format again.
     """
     try:
-        from playwright._impl._driver import compute_driver_executable
-
-        driver = compute_driver_executable()
-        cli = Path(driver[-1] if isinstance(driver, tuple) else driver)
-        lib = cli.parent / "lib"
-        for path in (lib / "coreBundle.js", lib / "server" / "chromium" / "chromiumSwitches.js"):
+        lib = _driver_lib()
+        for parts in _DRIVER_SOURCES:
+            path = lib.joinpath(*parts)
             if not path.is_file():
                 continue
-            match = _FEATURES_BLOCK.search(path.read_text(encoding="utf-8", errors="replace"))
-            if not match:
-                continue
-            body = re.sub(r"//[^\n]*", "", match.group(1))
-            if "?" in body:  # an entry depends on the environment
-                return None
-            return "--disable-features=" + ",".join(re.findall(r'"([^"]+)"', body))
+            found = parse_disabled_features(path.read_text(encoding="utf-8", errors="replace"))
+            if found:
+                return found
     except Exception:
         return None
     return None
@@ -133,25 +253,65 @@ def default_sandbox() -> bool:
     return True
 
 
+def _px(value: float) -> int:
+    return int(round(value))
+
+
+def display_args(
+    persona: personas.Persona, headless: bool | str, host: str | None = None
+) -> list[str]:
+    """Switches that give the browser the persona's screen.
+
+    Headed Chrome takes its screen from the real monitor and ignores
+    --screen-info; only the pixel ratio can be forced (a Mac persona is always
+    Retina). Headless is told the whole screen: --screen-info takes physical
+    pixels, so a Retina screen is declared at twice its CSS size, together with
+    --force-device-scale-factor (without it the CSS screen halves). The work
+    area (menu bar, taskbar) is declared too, so availHeight is not the full height.
+    """
+    display = persona.display
+    args: list[str] = []
+    if headless is True:
+        scale = display.scale if display else 1
+        if display:
+            width, height, top = display.width, display.height, display.top_inset
+            bottom = 0
+        else:
+            width, height = HEADLESS_SCREEN
+            top, bottom = 0, WINDOWS_TASKBAR if persona.platform == "windows" else 0
+        spec = f"{{0,0 {_px(width * scale)}x{_px(height * scale)}"
+        if top:
+            spec += f" workAreaTop={_px(top * scale)}"
+        if bottom:
+            spec += f" workAreaBottom={_px(bottom * scale)}"
+        args += [f"--window-size={width},{height - top - bottom}", f"--screen-info={spec}}}"]
+        if scale != 1:
+            args.append(f"--force-device-scale-factor={display.scale_arg}")
+        angle = HEADLESS_ANGLE.get(host or host_os())
+        if angle:
+            args.append(f"--use-angle={angle}")
+    elif headless == "offscreen":
+        args += ["--window-position=-32000,-32000", "--window-size=1600,900"]
+    else:
+        args.append("--start-maximized")
+    if headless is not True and display and display.scale != 1:
+        args.append(f"--force-device-scale-factor={display.scale_arg}")
+    return args
+
+
 def build_args(
     persona: personas.Persona,
     proxy_url: str | None = None,
     headless: bool | str = False,
     extra_args: tuple[str, ...] | list[str] = (),
+    host: str | None = None,
 ) -> list[str]:
     """Command-line switches for a launch (Playwright adds its own before these)."""
     args = persona.to_args()
     if proxy_url:
         args.append(f"--proxy-server={proxy_url}")
     args += ["--no-first-run", "--no-default-browser-check", "--hide-crash-restore-bubble"]
-    if headless is True:
-        # Headless otherwise reports an 800x600 screen.
-        w, h = HEADLESS_SCREEN
-        args += [f"--window-size={w},{h}", f"--screen-info={{0,0 {w}x{h}}}"]
-    elif headless == "offscreen":
-        args += ["--window-position=-32000,-32000", "--window-size=1600,900"]
-    else:
-        args.append("--start-maximized")
+    args += display_args(persona, headless, host)
     args += list(extra_args)
     return args
 
@@ -175,6 +335,7 @@ class ChromeEngine:
         extra_args: tuple[str, ...] | list[str] = (),
         allow_unsupported: bool = False,
         sandbox: bool | None = None,
+        restrict_bridge: bool = True,
     ) -> None:
         if headless not in (True, False, "offscreen"):
             raise ValueError("headless must be True, False or 'offscreen'")
@@ -191,12 +352,15 @@ class ChromeEngine:
         self._extra_args = tuple(extra_args)
         self._allow_unsupported = allow_unsupported
         self.sandbox = default_sandbox() if sandbox is None else sandbox
+        # Serve the loopback proxy bridge only to this process and its browser.
+        self.restrict_bridge = restrict_bridge
 
         self.persona: personas.Persona | None = None
         self.geo: ExitGeo | None = None
         self.bridge: ProxyBridge | None = None
         self.args: list[str] = []
         self.warnings: list[str] = []
+        self._features_overridden = False
         self.crashes: list[str] = []
         self.context: Any = None
         self._playwright: Any = None
@@ -224,7 +388,14 @@ class ChromeEngine:
 
         upstream = Upstream.parse(self._proxy) if self._proxy else None
         if upstream:
-            self.bridge = await ProxyBridge(upstream).start()
+            guard = PeerGuard() if self.restrict_bridge else None
+            self.bridge = await ProxyBridge(upstream, guard=guard).start()
+            if self.bridge.guard_error:
+                self.warnings.append(
+                    "The proxy bridge could not check who connects to it "
+                    f"({self.bridge.guard_error}); other programs on this machine can use "
+                    "the profile's proxy while it is open"
+                )
 
         if upstream and self.geoip and not (persona.timezone and persona.locale):
             self.geo = await self._lookup_geo()
@@ -241,6 +412,12 @@ class ChromeEngine:
             extra_args=self._extra_args,
         )
 
+        ignored = self._ignored_default_args()
+        if self._features_overridden:
+            # Chromium keeps the last value of a repeated switch and Playwright's
+            # own come first, so an empty list replaces Playwright's.
+            self.args.append("--disable-features=")
+
         from playwright.async_api import async_playwright
 
         self._playwright = await async_playwright().start()
@@ -253,7 +430,7 @@ class ChromeEngine:
             executable_path=str(executable),
             headless=self.headless is True,
             args=self.args,
-            ignore_default_args=self._ignored_default_args(),
+            ignore_default_args=ignored,
             no_viewport=True,
             chromium_sandbox=self.sandbox,
             accept_downloads=True,
@@ -339,9 +516,13 @@ class ChromeEngine:
         if features:
             ignored.append(features)
         else:
+            # Never launch with Playwright's list: it turns off third-party storage
+            # partitioning and HTTPS upgrades and gets the browser called a bot.
+            self._features_overridden = True
             self.warnings.append(
-                "Playwright's --disable-features list could not be removed: third-party "
-                "storage partitioning and HTTPS upgrades stay off"
+                "Could not read Playwright's --disable-features list from its driver "
+                "(its format changed); replacing it with an empty one instead. "
+                "Pin Playwright to a version the engine understands."
             )
         return ignored
 

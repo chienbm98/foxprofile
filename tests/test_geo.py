@@ -123,9 +123,11 @@ def test_check_geo_automatic(fake_lookups):
 
 
 def test_check_geo_reports_the_locale_a_profile_keeps(tmp_path, fake_lookups):
-    from chrome_engine.geo import remembered_locale
+    from chrome_engine.geo import GEO_LOCALE_FILE, remembered_locale
 
-    remembered_locale(tmp_path, "VN", "en-VN")
+    (tmp_path / GEO_LOCALE_FILE).write_text(
+        '{"country": "VN", "locale": "en-VN"}', encoding="utf-8"
+    )
     r = check_geo(None, profile_dir=str(tmp_path))
     assert (r.locale, r.locale_pinned) == ("en-VN", False)
     # A locale kept for another country does not apply to this exit IP.
@@ -328,12 +330,26 @@ def test_camoufox_runner_keeps_the_locale(tmp_path, monkeypatch):
 
     from src.services.browser.runner import stable_locale
 
-    picks = iter(["es", "en"])
+    # India has no dominant language, so the first draw stands and is then kept.
+    picks = iter(["hi", "en"])
     monkeypatch.setattr(
-        cg, "get_geolocation", lambda ip: types.SimpleNamespace(locale=Locale(next(picks), "US"))
+        cg, "get_geolocation", lambda ip: types.SimpleNamespace(locale=Locale(next(picks), "IN"))
     )
-    assert stable_locale(str(tmp_path), "203.0.113.5") == "es-US"
-    assert stable_locale(str(tmp_path), "203.0.113.5") == "es-US"
+    assert stable_locale(str(tmp_path), "203.0.113.5") == "hi-IN"
+    assert stable_locale(str(tmp_path), "203.0.113.5") == "hi-IN"
+
+
+def test_camoufox_runner_prefers_en_us_for_a_us_exit_ip(tmp_path, monkeypatch):
+    """The draw gives es-US about one time in eleven; the Chrome engine shares the rule."""
+    import camoufox.geolocation as cg
+    from camoufox.locales import Locale
+
+    from src.services.browser.runner import stable_locale
+
+    monkeypatch.setattr(
+        cg, "get_geolocation", lambda ip: types.SimpleNamespace(locale=Locale("es", "US"))
+    )
+    assert stable_locale(str(tmp_path), "203.0.113.5") == "en-US"
 
 
 def test_geoip_draw_cannot_change_the_kept_locale(monkeypatch):

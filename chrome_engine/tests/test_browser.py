@@ -58,7 +58,7 @@ async def _probe(chrome_exe, profile_dir, **kwargs):
 def test_fingerprint_is_coherent(chrome_exe, tmp_path, headless):
     p = persona()
     eng, fp = run(_probe(chrome_exe, tmp_path, persona=p, headless=headless))
-    issues = probe.check(eng.persona, fp)
+    issues = probe.errors(probe.check(eng.persona, fp))
     assert issues == [], "\n".join(map(str, issues))
     assert probe.chrome_major(fp) == 148
     assert eng.crashes == []
@@ -70,14 +70,14 @@ def test_brands(chrome_exe, tmp_path, brand):
     if HOST == "linux":
         pytest.skip("Edge personas are not offered on Linux")
     eng, fp = run(_probe(chrome_exe, tmp_path, persona=p, headless=True))
-    assert probe.check(eng.persona, fp) == []
+    assert probe.errors(probe.check(eng.persona, fp)) == []
 
 
 @pytest.mark.skipif(HOST != "windows", reason="cross-OS persona measured on Windows")
 def test_macos_persona_on_windows_host(chrome_exe, tmp_path):
     p = persona(platform="macos")
     eng, fp = run(_probe(chrome_exe, tmp_path, persona=p, headless=True))
-    assert probe.check(eng.persona, fp) == []
+    assert probe.errors(probe.check(eng.persona, fp)) == []
     assert "Apple" in fp["webgl"]["renderer"]
     assert eng.warnings  # fonts are still the host's
 
@@ -178,7 +178,7 @@ def test_authenticated_proxy(chrome_exe, tmp_path, proxy_cls):
                 fp = await probe.collect(context)
             finally:
                 await eng.stop()
-            issues = probe.check(eng.persona, fp)
+            issues = probe.errors(probe.check(eng.persona, fp))
             assert issues == [], "\n".join(map(str, issues))
             assert fp["webrtcCandidates"] == []
             if isinstance(upstream, Socks5Proxy):
@@ -260,7 +260,7 @@ def test_geoip_fills_timezone_locale_and_position(chrome_exe, tmp_path, monkeypa
                 await eng.stop()
             assert seen and seen[0].startswith("http://127.0.0.1:")  # through the bridge
             assert (eng.persona.timezone, eng.persona.locale) == ("Asia/Tokyo", "ja-JP")
-            assert probe.check(eng.persona, fp) == []
+            assert probe.errors(probe.check(eng.persona, fp)) == []
             assert coords == pytest.approx([35.68, 139.69])
         finally:
             await upstream.stop()
@@ -309,6 +309,7 @@ def test_automation_switches_are_gone(chrome_exe, tmp_path):
     # Playwright's feature list (storage partitioning off, HTTPS upgrades off...) is gone.
     assert "--disable-features=" not in cmdline
     assert "ThirdPartyStoragePartitioning" not in cmdline
+    assert "--disable-features" not in cmdline  # and not replaced either
 
 
 def test_popups_are_blocked_like_a_normal_browser(chrome_exe, tmp_path):
@@ -329,8 +330,12 @@ def test_popups_are_blocked_like_a_normal_browser(chrome_exe, tmp_path):
     assert run(go()) == ("true", 1)
 
 
-def test_third_party_storage_is_partitioned(chrome_exe, tmp_path):
-    """Playwright turns partitioning off; the engine must turn it back on."""
+@pytest.mark.parametrize("list_is_readable", [True, False])
+def test_third_party_storage_is_partitioned(chrome_exe, tmp_path, monkeypatch, list_is_readable):
+    """Playwright turns partitioning off; the engine must turn it back on, also when
+    it cannot read Playwright's list and overrides the switch instead."""
+    if not list_is_readable:
+        monkeypatch.setattr(engine_mod, "playwright_disabled_features_arg", lambda: None)
 
     async def go():
         top = await Origin("127.0.0.1").start()
@@ -378,7 +383,7 @@ def test_webrtc_policy_follows_the_proxy(chrome_exe, tmp_path):
             fp = await probe.collect(context)
         finally:
             await eng.stop()
-        assert probe.check(eng.persona, fp) == []
+        assert probe.errors(probe.check(eng.persona, fp)) == []
         assert policy(tmp_path) == engine_mod.WEBRTC_POLICY_DIRECT
 
         upstream = await HttpProxy().start()
@@ -426,7 +431,75 @@ def test_parallel_profiles_are_isolated(chrome_exe, tmp_path):
 
     results = run(go(), timeout=180)
     for i, (p, fp, cookie) in enumerate(results):
-        assert probe.check(p, fp) == []
+        assert probe.errors(probe.check(p, fp)) == []
         assert cookie == f"who={i}"
         assert fp["main"]["hardwareConcurrency"] == 4 * (i + 1)
     assert len({fp["canvasHash"] for _, fp, _ in results}) == 3
+
+
+def test_headless_has_a_gpu_and_the_same_canvas_as_headed(chrome_exe, tmp_path):
+    """Playwright's empty --use-angle left headless without WebGL and drew canvas in
+    software, so the same profile looked like two devices."""
+
+    async def one(headless):
+        _, fp = await _probe(chrome_exe, tmp_path, persona=persona(), headless=headless)
+        return fp
+
+    headless = run(one(True))
+    headed = run(one(False))
+    assert "renderer" in headless["webgl"], headless["webgl"]
+    assert headless["webgl"] == headed["webgl"]
+    assert headless["canvasHash"] == headed["canvasHash"]
+
+
+@pytest.mark.skipif(HOST != "macos", reason="a macOS persona's screen is checked on a Mac host")
+@pytest.mark.parametrize("headless", [True, False])
+def test_macos_persona_is_retina(chrome_exe, tmp_path, headless):
+    p = persona()
+    _, fp = run(_probe(chrome_exe, tmp_path, persona=p, headless=headless))
+    assert fp["screen"]["dpr"] == 2
+    if headless:
+        display = p.display
+        assert (fp["screen"]["width"], fp["screen"]["height"]) == (display.width, display.height)
+        assert fp["screen"]["availTop"] == display.top_inset
+        assert fp["screen"]["availHeight"] == display.height - display.top_inset
+        assert fp["window"]["innerWidth"] <= fp["screen"]["width"]
+    assert probe.errors(probe.check(p, fp)) == []
+
+
+def test_headless_work_area_is_below_the_full_screen(chrome_exe, tmp_path):
+    p = persona()
+    _, fp = run(_probe(chrome_exe, tmp_path, persona=p, headless=True))
+    screen = fp["screen"]
+    assert screen["availHeight"] < screen["height"]
+
+
+def test_bridge_guard_serves_the_browser(chrome_exe, tmp_path):
+    """The guard recognises Chromium's network process as ours (strangers are
+    turned away: see test_proxy_bridge.py)."""
+
+    async def go():
+        origin = await Origin("localhost").start()
+        upstream = await HttpProxy().start()
+        eng = ChromeEngine(
+            tmp_path,
+            executable=chrome_exe,
+            persona=persona(),
+            proxy=upstream.url,
+            headless=True,
+            extra_args=THROUGH_PROXY,
+        )
+        context = await eng.start()
+        try:
+            assert eng.bridge is not None and eng.bridge.guard is not None
+            page = context.pages[0]
+            await page.goto(origin.url + "/")
+            assert "origin-ok" in await page.content()
+            assert eng.bridge.rejected == 0
+            assert not any("bridge" in w for w in eng.warnings)
+        finally:
+            await eng.stop()
+            await upstream.stop()
+            await origin.stop()
+
+    run(go())
