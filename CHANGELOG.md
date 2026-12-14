@@ -17,6 +17,9 @@
 ### Tài liệu
 - `chrome_engine/README.md`, `README.md`, `README.vi.md`: cập nhật Giới hạn đã biết theo kết quả rà soát 11/12/2026 (headless không còn "0 issue" như cũ, `measureText`, WebGPU, giọng đọc, Visitor ID trùng khi chung IP → mỗi profile một proxy, trên Mac chỉ dùng persona macOS) và bảng kết quả đo trước/sau.
 
+### Phụ thuộc
+- Ghim `camoufox[geoip]>=0.5.9,<0.5.11`. Bản 0.5.11 (chỉ cài được trên Python 3.11 trở lên) chuyển thành lớp vỏ của gói mới `camoucore`, đổi cấu trúc module nên FoxProfile không chạy được (`No module named 'camoufox.virtdisplay'`), và bật mặc định telemetry gửi thống kê anti-bot kèm tên miền nhà cung cấp proxy về server của Camoufox.
+
 ## [2.5.0] - 2026-11-25
 
 ### Thêm
