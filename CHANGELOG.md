@@ -4,6 +4,8 @@
 
 ## [Unreleased]
 
+## [2.6.0] - 2026-12-14
+
 ### Sửa
 - Chrome engine: gỡ được danh sách `--disable-features` của Playwright 1.53 trở lên. Playwright đổi cách khai báo danh sách (thành hàm, rồi nằm trong `coreBundle.js`) nên bộ đọc cũ trả về rỗng và cờ này lọt qua: fingerprint.com gọi trình duyệt là "bad bot (chromium_automation)" ở mọi lượt chạy, và tắt lưu trữ phân vùng bên thứ ba, nâng cấp HTTPS. Bộ đọc nay hiểu các dạng đã biết; đọc không được thì engine ghi đè bằng `--disable-features=` rỗng và báo cảnh báo thay vì âm thầm để lọt. Test đọc thẳng driver Playwright đang cài (không cần browser) nên lần sau Playwright đổi định dạng là CI đỏ. Ghim `playwright>=1.53,<1.63` trong `requirements.txt`.
 - Chrome engine, headless trên macOS: bỏ `--use-angle` rỗng của Playwright (làm tắt GPU: không WebGL/WebGPU, canvas vẽ bằng phần mềm, probe báo `webgl_unavailable`) và `--enable-use-zoom-for-dsf=false`; dùng `--use-angle=metal`. Canvas của cùng một profile nay giống nhau giữa chạy có cửa sổ và headless; fingerprint.com không còn báo máy ảo ở headless.
@@ -96,7 +98,8 @@
 
 Phát hành đầu tiên của FoxProfile: vân tay cố định theo profile, proxy riêng, xuất/nhập cookie (JSON và Netscape), REST API, giao diện tiếng Việt/tiếng Anh.
 
-[Unreleased]: https://github.com/chienbm98/foxprofile/compare/v2.5.0...HEAD
+[Unreleased]: https://github.com/chienbm98/foxprofile/compare/v2.6.0...HEAD
+[2.6.0]: https://github.com/chienbm98/foxprofile/compare/v2.5.0...v2.6.0
 [2.5.0]: https://github.com/chienbm98/foxprofile/compare/v2.4.1...v2.5.0
 [2.4.1]: https://github.com/chienbm98/foxprofile/compare/v2.4.0...v2.4.1
 [2.4.0]: https://github.com/chienbm98/foxprofile/compare/v2.3.1...v2.4.0
