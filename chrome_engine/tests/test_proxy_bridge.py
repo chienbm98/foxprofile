@@ -1,10 +1,11 @@
 import asyncio
 import json
+import sys
 from collections import deque
 
 import pytest
 
-from chrome_engine.proxy_bridge import ProxyBridge, Upstream, open_tunnel
+from chrome_engine.proxy_bridge import PeerGuard, ProxyBridge, Upstream, open_tunnel
 
 from .servers import HttpProxy, Origin, Socks5Proxy, http_get_via_connect, http_get_via_proxy
 
@@ -279,3 +280,97 @@ def test_non_http_absolute_target_gives_400():
             await bridge.stop()
 
     run(test())
+
+
+# --- who may use the bridge --------------------------------------------------
+
+_CONNECT_FROM_CHILD = (
+    "import socket, sys\n"
+    "s = socket.create_connection(('127.0.0.1', int(sys.argv[1])), timeout=10)\n"
+    "s.sendall(f'CONNECT 127.0.0.1:{sys.argv[2]} HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n'.encode())\n"
+    "print(s.recv(100).split(b'\\r\\n')[0].decode() or 'closed')\n"
+)
+
+
+async def _child_connect(bridge_port, origin_port):
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-c",
+        _CONNECT_FROM_CHILD,
+        str(bridge_port),
+        str(origin_port),
+        stdout=asyncio.subprocess.PIPE,
+    )
+    out, _ = await proc.communicate()
+    return out.decode().strip()
+
+
+def test_guard_lets_this_process_and_its_children_in():
+    async def test(origin, upstream, bridge):
+        guarded = await ProxyBridge(Upstream.parse(upstream.url), guard=PeerGuard()).start()
+        try:
+            assert guarded.guard is not None and guarded.guard_error is None
+            status, _ = await http_get_via_connect(guarded.port, "127.0.0.1", origin.port)
+            assert status == 200
+            # The browser is a child (grandchild) of the process that owns the bridge.
+            assert (await _child_connect(guarded.port, origin.port)).startswith("HTTP/1.1 200")
+            assert guarded.rejected == 0
+        finally:
+            await guarded.stop()
+
+    run(_with_servers(test, HttpProxy))
+
+
+def test_guard_turns_other_programs_away():
+    async def test(origin, upstream, bridge):
+        guarded = await ProxyBridge(Upstream.parse(upstream.url), guard=PeerGuard()).start()
+        # Another program: not this process, not one it started. A sleeping helper
+        # stands in for the browser, so this test process is the outsider.
+        helper = await asyncio.create_subprocess_exec(
+            sys.executable, "-c", "import time; time.sleep(60)"
+        )
+        try:
+            guarded.guard = PeerGuard(root_pid=helper.pid)
+            with pytest.raises((asyncio.IncompleteReadError, ConnectionError)):
+                # closed without an answer
+                await http_get_via_connect(guarded.port, "127.0.0.1", origin.port)
+            assert origin.hits == []
+            assert upstream.requests == []  # nothing reached the upstream proxy
+            assert guarded.rejected == 1
+            assert "rejected" in guarded.errors[-1]
+        finally:
+            helper.kill()
+            await helper.wait()
+            await guarded.stop()
+
+    run(_with_servers(test, HttpProxy))
+
+
+def test_guard_that_cannot_recognise_itself_is_switched_off_and_says_why(monkeypatch):
+    async def test(origin, upstream, bridge):
+        monkeypatch.setattr(PeerGuard, "self_test", lambda self, host: "AccessDenied: no")
+        guarded = await ProxyBridge(Upstream.parse(upstream.url), guard=PeerGuard()).start()
+        try:
+            assert guarded.guard is None
+            assert guarded.guard_error == "AccessDenied: no"
+            status, _ = await http_get_via_connect(guarded.port, "127.0.0.1", origin.port)
+            assert status == 200
+        finally:
+            await guarded.stop()
+
+    run(_with_servers(test, HttpProxy))
+
+
+def test_peer_guard_ignores_processes_it_cannot_read(monkeypatch):
+    import psutil
+
+    guard = PeerGuard()
+
+    class Denied:
+        pid = 1
+
+        def net_connections(self, kind):
+            raise psutil.AccessDenied(1)
+
+    monkeypatch.setattr(PeerGuard, "_processes", lambda self: [Denied()])
+    assert guard.owns(("127.0.0.1", 1)) is False

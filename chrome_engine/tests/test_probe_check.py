@@ -218,3 +218,164 @@ def test_webgl_platform_match(renderer, platform, ok):
 def test_chrome_major():
     assert probe.chrome_major(good_fp()) == 148
     assert probe.chrome_major({}) is None
+
+
+# --- known limits: warnings, not errors ---------------------------------------------
+
+
+def with_limits(fp, **values):
+    """good_fp() plus the extra readings collect() takes (all coherent by default)."""
+    fp = copy.deepcopy(fp)
+    fp.update(
+        {
+            "measureText": 150.2,
+            "webgpu": {"vendor": "intel", "architecture": "gen-12lp"},
+            "voices": ["Microsoft David - English (United States)", "Microsoft Zira"],
+            "fonts": ["Segoe UI", "Calibri", "Consolas", "Tahoma"],
+            "widevine": True,
+        }
+    )
+    fp["screen"] = {**fp["screen"], "availHeight": 1040, "availTop": 0, "dpr": 1}
+    fp.update(values)
+    return fp
+
+
+def limits(fp, persona=PERSONA):
+    return {i.code: i for i in probe.check(persona, fp) if i.severity == probe.WARNING}
+
+
+def test_coherent_fingerprint_with_every_reading_has_nothing_to_report():
+    assert probe.check(PERSONA, with_limits(good_fp())) == []
+
+
+def test_issue_severity_and_helpers():
+    err = probe.Issue("a", "x")
+    warn = probe.Issue("b", "y", probe.WARNING)
+    assert (err.severity, str(err)) == ("error", "a: x")
+    assert str(warn) == "warning b: y"
+    assert probe.errors([err, warn]) == [err]
+    assert probe.warnings([err, warn]) == [warn]
+
+
+@pytest.mark.parametrize("width", [0, -0.0005, 0.3])
+def test_measure_text_near_zero_is_a_warning(width):
+    found = limits(with_limits(good_fp(), measureText=width))
+    assert set(found) == {"measure_text"}
+    assert "fingerprint-chromium" in found["measure_text"].detail
+
+
+def test_measure_text_of_a_real_width_is_fine():
+    assert "measure_text" not in limits(with_limits(good_fp(), measureText=95.6))
+
+
+@pytest.mark.parametrize(
+    ("webgpu", "code"),
+    [
+        ({"vendor": "apple", "architecture": "metal-3"}, "webgpu_vendor"),
+        ({"unavailable": True}, "webgpu_unavailable"),
+        ({"error": "TypeError: no gpu"}, "webgpu_unavailable"),
+    ],
+)
+def test_webgpu_that_gives_the_host_away(webgpu, code):
+    assert set(limits(with_limits(good_fp(), webgpu=webgpu))) == {code}
+
+
+def test_webgpu_vendor_fits_the_persona_os():
+    mac = Persona(seed=1, platform="macos", platform_version="15.6.1")
+    ok = with_limits(good_fp(), webgpu={"vendor": "apple", "architecture": "metal-3"})
+    ok.update(voices=["Samantha"], fonts=["Helvetica Neue", "Menlo", "Lucida Grande"])
+    assert limits(ok, mac) == {}
+    bad = {**ok, "webgpu": {"vendor": "nvidia", "architecture": "ada"}}
+    assert set(limits(bad, mac)) == {"webgpu_vendor"}
+
+
+def test_windows_persona_with_the_hosts_speech_voices():
+    found = limits(with_limits(good_fp(), voices=["Samantha", "Alex", "Daniel"]))
+    assert set(found) == {"speech_voices"}
+
+
+def test_macos_persona_with_windows_voices():
+    mac = Persona(seed=1, platform="macos", platform_version="15.6.1")
+    fp = with_limits(
+        good_fp(),
+        webgpu={"vendor": "apple", "architecture": "metal-3"},
+        fonts=["Helvetica Neue", "Menlo", "Lucida Grande"],
+        voices=["Microsoft David - English (United States)"],
+    )
+    assert set(limits(fp, mac)) == {"speech_voices"}
+
+
+def test_no_voices_is_not_reported():
+    assert limits(with_limits(good_fp(), voices=[])) == {}
+    assert limits(with_limits(good_fp(), voices=None)) == {}
+
+
+def test_windows_persona_with_mac_fonts():
+    fonts = ["Calibri", "Helvetica Neue", "Menlo", "Tahoma"]
+    found = limits(with_limits(good_fp(), fonts=fonts))
+    assert set(found) == {"fonts_missing", "fonts_foreign"}
+    assert "Segoe UI" in found["fonts_missing"].detail
+    assert "Helvetica Neue" in found["fonts_foreign"].detail
+
+
+def test_macos_persona_with_windows_fonts():
+    mac = Persona(seed=1, platform="macos", platform_version="15.6.1")
+    fp = with_limits(
+        good_fp(),
+        webgpu={"vendor": "apple", "architecture": "metal-3"},
+        voices=["Samantha"],
+        fonts=["Helvetica Neue", "Segoe UI", "Calibri"],
+    )
+    found = limits(fp, mac)
+    assert set(found) == {"fonts_missing", "fonts_foreign"}
+    assert "Menlo" in found["fonts_missing"].detail
+    assert "Segoe UI" in found["fonts_foreign"].detail
+
+
+def test_linux_persona_is_not_judged_on_fonts_voices_or_gpu():
+    linux = Persona(seed=1, platform="linux", platform_version="6.8.0")
+    fp = with_limits(
+        good_fp(), fonts=[], voices=["Samantha"], webgpu={"vendor": "apple", "architecture": "x"}
+    )
+    assert limits(fp, linux) == {}
+
+
+def test_missing_widevine_is_a_warning():
+    assert set(limits(with_limits(good_fp(), widevine=False))) == {"widevine"}
+
+
+def test_full_height_work_area_is_a_warning():
+    fp = with_limits(good_fp())
+    fp["screen"] = {**fp["screen"], "availHeight": 1080, "availTop": 0}
+    assert set(limits(fp)) == {"screen_avail"}
+    fp["screen"]["availTop"] = 25  # a menu bar at the top is a work area
+    assert limits(fp) == {}
+
+
+def test_readings_that_were_not_collected_are_skipped():
+    """check() takes hand-built or older fingerprints: absent is not wrong."""
+    assert probe.check(PERSONA, good_fp()) == []
+
+
+def test_pixel_ratio_must_match_the_persona_screen():
+    mac = Persona(seed=1, platform="macos", platform_version="15.6.1")  # Retina from the seed
+    fp = good_fp()
+    fp["screen"] = {**fp["screen"], "dpr": 1}
+    assert "device_pixel_ratio" in codes(fp, mac)
+    fp["screen"]["dpr"] = 2
+    assert "device_pixel_ratio" not in codes(fp, mac)
+    # A Windows persona has no pixel ratio to keep.
+    assert "device_pixel_ratio" not in codes(fp, PERSONA)
+
+
+def test_known_limits_never_count_as_errors():
+    fp = with_limits(
+        good_fp(),
+        measureText=0,
+        widevine=False,
+        voices=["Samantha"],
+        webgpu={"vendor": "apple", "architecture": "metal-3"},
+        fonts=[],
+    )
+    assert probe.errors(probe.check(PERSONA, fp)) == []
+    assert len(probe.warnings(probe.check(PERSONA, fp))) >= 5

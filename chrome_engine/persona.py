@@ -35,6 +35,22 @@ _CORES: dict[str, list[tuple[int, float]]] = {
     "linux": [(4, 0.20), (8, 0.35), (12, 0.20), (16, 0.25)],
 }
 
+# What a Mac reports as its screen, in CSS pixels, and the height of the menu bar
+# that macOS takes off the work area (availTop). Every Apple laptop and Apple
+# display is Retina (devicePixelRatio 2); notched MacBooks have the taller bar.
+# (width, height, menu bar, weight)
+_MAC_DISPLAYS: list[tuple[tuple[int, int, int], float]] = [
+    ((1440, 900, 25), 0.25),  # MacBook Air 13" (M1) default
+    ((1470, 956, 37), 0.20),  # MacBook Air 13"/15" default
+    ((1512, 982, 37), 0.25),  # MacBook Pro 14" default
+    ((1728, 1117, 37), 0.20),  # MacBook Pro 16" default
+    ((1680, 1050, 25), 0.05),  # older 15" / scaled external
+    ((1920, 1080, 25), 0.05),  # 4K external set to "looks like 1080p"
+]
+MAC_SCALE = 2
+# Work-area insets (CSS pixels) of a Windows desktop at 100%: the 40px taskbar.
+WINDOWS_TASKBAR = 40
+
 _LOCALE = re.compile(r"^[a-z]{2,3}(-[A-Z]{2})?$")
 _VERSION = re.compile(r"^\d+\.\d+\.\d+$")
 
@@ -63,6 +79,28 @@ class PersonaError(ValueError):
 
 
 @dataclass(frozen=True)
+class Display:
+    """A screen in CSS pixels. `top_inset` is the menu bar (macOS); `scale` the pixel ratio."""
+
+    width: int
+    height: int
+    top_inset: int = 0
+    scale: float = 1
+
+    @property
+    def scale_arg(self) -> str:
+        return str(int(self.scale)) if float(self.scale).is_integer() else str(self.scale)
+
+
+def mac_display(seed: int) -> Display:
+    """The Mac screen a seed picks. Stable: the same seed always gives the same one."""
+    sizes = [d for d, _ in _MAC_DISPLAYS]
+    weights = [wt for _, wt in _MAC_DISPLAYS]
+    w, h, bar = Random(f"{seed}:display").choices(sizes, weights=weights, k=1)[0]
+    return Display(w, h, bar, MAC_SCALE)
+
+
+@dataclass(frozen=True)
 class Persona:
     seed: int
     platform: str
@@ -72,6 +110,15 @@ class Persona:
     # None: follow the proxy's exit IP (or the host when there is no proxy).
     timezone: str | None = None
     locale: str | None = None
+    # Screen the persona presents in CSS pixels, the height macOS takes for its
+    # menu bar, and the pixel ratio. None: macOS personas derive them from the
+    # seed (see display), so profiles saved before these fields existed get the
+    # same values a new profile with that seed would; other OSes keep the engine's
+    # default screen.
+    screen_width: int | None = None
+    screen_height: int | None = None
+    screen_top_inset: int | None = None
+    device_scale_factor: float | None = None
 
     def __post_init__(self) -> None:
         validate(self)
@@ -79,6 +126,20 @@ class Persona:
     def with_geo(self, timezone: str | None, locale: str | None) -> Persona:
         """Fill in timezone / locale only where the persona leaves them open."""
         return replace(self, timezone=self.timezone or timezone, locale=self.locale or locale)
+
+    @property
+    def display(self) -> Display | None:
+        """The screen this persona presents, or None to use the engine's default."""
+        if self.screen_width and self.screen_height:
+            return Display(
+                self.screen_width,
+                self.screen_height,
+                self.screen_top_inset or 0,
+                self.device_scale_factor or (MAC_SCALE if self.platform == "macos" else 1),
+            )
+        if self.platform == "macos":
+            return mac_display(self.seed)
+        return None
 
     def to_args(self) -> list[str]:
         """fingerprint-chromium switches for this persona."""
@@ -122,6 +183,21 @@ def validate(p: Persona) -> None:
         _check_timezone(p.timezone)
     if p.locale is not None and not _LOCALE.match(p.locale):
         raise PersonaError("locale must look like en-US or vi-VN")
+    for name in ("screen_width", "screen_height"):
+        value = getattr(p, name)
+        if value is not None and (not isinstance(value, int) or not 320 <= value <= 8192):
+            raise PersonaError(f"{name} must be an integer in 320..8192")
+    if (p.screen_width is None) != (p.screen_height is None):
+        raise PersonaError("screen_width and screen_height go together")
+    if p.screen_top_inset is not None and (
+        not isinstance(p.screen_top_inset, int)
+        or not 0 <= p.screen_top_inset < (p.screen_height or 0) // 2
+    ):
+        raise PersonaError("screen_top_inset must be a small non-negative integer")
+    if p.device_scale_factor is not None and not (
+        isinstance(p.device_scale_factor, (int, float)) and 1 <= p.device_scale_factor <= 4
+    ):
+        raise PersonaError("device_scale_factor must be 1..4")
 
 
 def _check_timezone(name: str) -> None:
@@ -161,7 +237,7 @@ def generate(
         raise PersonaError(f"platform must be one of {', '.join(PLATFORMS)}")
     seed = seed if seed is not None else 1 + secrets.randbelow(SEED_MAX)
     rng = Random(f"{seed}:{platform}")
-    return Persona(
+    persona = Persona(
         seed=seed,
         platform=platform,
         platform_version=_pick(rng, _PLATFORM_VERSIONS[platform]),
@@ -170,6 +246,16 @@ def generate(
         timezone=timezone,
         locale=locale,
     )
+    if platform == "macos":
+        d = mac_display(seed)
+        persona = replace(
+            persona,
+            screen_width=d.width,
+            screen_height=d.height,
+            screen_top_inset=d.top_inset,
+            device_scale_factor=d.scale,
+        )
+    return persona
 
 
 def persona_path(profile_dir: str | Path) -> Path:

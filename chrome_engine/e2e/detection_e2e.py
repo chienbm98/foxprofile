@@ -63,8 +63,11 @@ async def run(headless: bool | str, proxy: str | None) -> None:
             print(f"  persona          {engine.persona}")
             for warning in engine.warnings:
                 print(f"  warning          {warning}")
-            issues = probe.check(engine.persona, await probe.collect(context))
+            found = probe.check(engine.persona, await probe.collect(context))
+            issues = probe.errors(found)
             print(f"  self-check       {'ok' if not issues else '; '.join(map(str, issues))}")
+            for limit in probe.warnings(found):
+                print(f"  known limit      {limit}")
             page = context.pages[0]
             for name, url, wait, js in CHECKS:
                 try:

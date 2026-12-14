@@ -19,6 +19,24 @@ from aiohttp import web
 
 from .persona import Persona
 
+# Fonts every installation of an OS has, and fonts only the other OS has. A
+# persona's font list should hold the first and none of the second.
+WINDOWS_FONTS = ("Segoe UI", "Calibri", "Consolas", "Tahoma", "Cambria")
+MAC_FONTS = ("Helvetica Neue", "Menlo", "Lucida Grande", "Geneva")
+_FONT_OWN = {
+    "windows": ("Segoe UI", "Calibri", "Consolas"),
+    "macos": ("Helvetica Neue", "Menlo", "Lucida Grande"),
+}
+_FONT_FOREIGN = {
+    "windows": MAC_FONTS,
+    "macos": ("Segoe UI", "Calibri", "Consolas", "Cambria"),
+}
+# What navigator.gpu's adapter vendor looks like per OS (the real GPU of the host).
+_GPU_VENDORS = {
+    "windows": {"nvidia", "amd", "intel", "qualcomm", "microsoft", "arm"},
+    "macos": {"apple"},
+}
+
 _IDENTITY_JS = r"""
 () => ({
   userAgent: navigator.userAgent,
@@ -130,11 +148,57 @@ async () => {
       ['platform', 'platformVersion', 'architecture', 'bitness', 'model', 'fullVersionList']);
   }
 
+  // Canvas text width: a 23-character string is about 150px wide in any real browser.
+  const measureText = (() => {
+    try { const c = document.createElement('canvas').getContext('2d');
+          c.font = '16px Arial'; return c.measureText('Hello fingerprint world').width; }
+    catch (e) { return null; }
+  })();
+
+  let webgpu = null;
+  try {
+    const adapter = navigator.gpu ? await navigator.gpu.requestAdapter() : null;
+    webgpu = adapter ? {vendor: adapter.info.vendor, architecture: adapter.info.architecture} : {unavailable: true};
+  } catch (e) { webgpu = {error: String(e)}; }
+
+  const voices = await new Promise((resolve) => {
+    const names = () => speechSynthesis.getVoices().map(v => v.name);
+    try {
+      if (names().length) return resolve(names());
+      speechSynthesis.onvoiceschanged = () => resolve(names());
+      setTimeout(() => resolve(names()), 1500);
+    } catch (e) { resolve(null); }
+  });
+
+  const fonts = (() => {
+    const span = document.createElement('span');
+    span.style.cssText = 'position:absolute;left:-9999px;font-size:72px';
+    span.textContent = 'mmmmmmmmmmlli';
+    document.body.appendChild(span);
+    const width = (family) => { span.style.fontFamily = family; return span.offsetWidth; };
+    const bases = ['monospace', 'serif', 'sans-serif'];
+    const baseWidth = Object.fromEntries(bases.map(b => [b, width(b)]));
+    const present = %FONTS%.filter(f => bases.some(b => width(`'${f}',${b}`) !== baseWidth[b]));
+    span.remove();
+    return present;
+  })();
+
+  let widevine = false;
+  try {
+    await navigator.requestMediaKeySystemAccess('com.widevine.alpha', [{
+      initDataTypes: ['cenc'],
+      videoCapabilities: [{contentType: 'video/mp4; codecs="avc1.42E01E"'}],
+    }]);
+    widevine = true;
+  } catch (e) { widevine = false; }
+
   return {
     main: identity, worker, iframe, serviceWorker, sharedWorker, uaData, canvasHash, audioHash, webgl, cdpDetected,
+    measureText, webgpu, voices, fonts, widevine,
     webrtcCandidates: candidates,
     screen: {width: screen.width, height: screen.height, availWidth: screen.availWidth,
-             availHeight: screen.availHeight, colorDepth: screen.colorDepth, dpr: devicePixelRatio},
+             availHeight: screen.availHeight, availTop: screen.availTop,
+             colorDepth: screen.colorDepth, dpr: devicePixelRatio},
     window: {outerWidth, outerHeight, innerWidth, innerHeight},
     scrollbarWidth: (() => {
       const d = document.createElement('div');
@@ -150,7 +214,9 @@ async () => {
     timezoneOffset: new Date().getTimezoneOffset(),
   };
 }
-""".replace("%IDENTITY%", json.dumps(_IDENTITY_JS.strip()))
+""".replace("%IDENTITY%", json.dumps(_IDENTITY_JS.strip())).replace(
+    "%FONTS%", json.dumps([*WINDOWS_FONTS, *MAC_FONTS])
+)
 
 _SERVICE_WORKER_JS = (
     "self.addEventListener('message', (e) => e.source.postMessage(("
@@ -240,13 +306,34 @@ async def collect(context: Any, page: Any = None) -> dict[str, Any]:
         return result
 
 
+ERROR, WARNING = "error", "warning"
+
+
 @dataclass(frozen=True)
 class Issue:
+    """A way the browser disagrees with its persona or itself.
+
+    An `error` is something a profile's configuration got wrong or can fix. A
+    `warning` is a known limit of the engine or its Chromium build (the host's
+    fonts or voices, GPU details, a missing Widevine, a broken measureText):
+    worth knowing, not something a launch can repair.
+    """
+
     code: str
     detail: str
+    severity: str = ERROR
 
     def __str__(self) -> str:
-        return f"{self.code}: {self.detail}"
+        prefix = "warning " if self.severity == WARNING else ""
+        return f"{prefix}{self.code}: {self.detail}"
+
+
+def errors(issues: list[Issue]) -> list[Issue]:
+    return [i for i in issues if i.severity == ERROR]
+
+
+def warnings(issues: list[Issue]) -> list[Issue]:
+    return [i for i in issues if i.severity == WARNING]
 
 
 _UA_OS = {"windows": "Windows NT", "macos": "Macintosh", "linux": "X11; Linux"}
@@ -469,7 +556,89 @@ def check(persona: Persona, fp: dict[str, Any]) -> list[Issue]:
             "scrollbar_width",
             f"scrollbars are {fp.get('scrollbarWidth')}px wide",
         )
+
+    display = persona.display
+    if display and display.scale != 1 and "dpr" in screen:
+        expect(
+            screen["dpr"] == display.scale,
+            "device_pixel_ratio",
+            f"devicePixelRatio is {screen['dpr']}, persona has {display.scale}",
+        )
+    _check_known_limits(persona, fp, issues)
     return issues
+
+
+def _check_known_limits(persona: Persona, fp: dict[str, Any], issues: list[Issue]) -> None:
+    """Warnings: what the engine cannot configure away. Values a probe did not
+    collect (older fingerprints, a failed read) are skipped, not reported."""
+
+    def warn(code: str, detail: str) -> None:
+        issues.append(Issue(code, detail, WARNING))
+
+    platform = persona.platform
+
+    width = fp.get("measureText")
+    if isinstance(width, (int, float)) and abs(width) < 1:
+        warn(
+            "measure_text",
+            f"canvas measureText() gives {width:.4g}px for a 23-character string (about 150px "
+            "in a real browser): a bug of the fingerprint-chromium build; CreepJS shows it and "
+            "pages that lay out canvas text break",
+        )
+
+    screen = fp.get("screen") or {}
+    if platform in ("windows", "macos") and "availHeight" in screen:
+        no_inset = screen.get("availHeight") == screen.get("height") and not screen.get("availTop")
+        if no_inset:
+            warn(
+                "screen_avail",
+                "availHeight equals the full screen height: a desktop has a "
+                f"{'menu bar' if platform == 'macos' else 'taskbar'}",
+            )
+
+    gpu = fp.get("webgpu")
+    if isinstance(gpu, dict) and platform in _GPU_VENDORS:
+        vendor = str(gpu.get("vendor") or "").lower()
+        if gpu.get("unavailable") or gpu.get("error"):
+            warn("webgpu_unavailable", "navigator.gpu has no adapter; Chrome on a desktop has one")
+        elif vendor not in _GPU_VENDORS[platform]:
+            warn(
+                "webgpu_vendor",
+                f"WebGPU adapter vendor is {vendor!r}, not a {platform} GPU "
+                f"(the host's real GPU shows through; WebGL says {_renderer_of(fp)!r})",
+            )
+
+    voices = fp.get("voices")
+    if isinstance(voices, list) and voices and platform in ("windows", "macos"):
+        microsoft = [v for v in voices if str(v).startswith("Microsoft")]
+        if platform == "windows" and not microsoft:
+            warn(
+                "speech_voices",
+                f"{len(voices)} speech voices, none named Microsoft ...: a Windows persona "
+                "shows the host's voices",
+            )
+        elif platform == "macos" and microsoft:
+            warn("speech_voices", "a macOS persona shows Windows speech voices (Microsoft ...)")
+
+    fonts = fp.get("fonts")
+    if isinstance(fonts, list) and platform in _FONT_OWN:
+        missing = [f for f in _FONT_OWN[platform] if f not in fonts]
+        foreign = [f for f in _FONT_FOREIGN[platform] if f in fonts]
+        if missing:
+            warn("fonts_missing", f"core {platform} fonts are missing: {', '.join(missing)}")
+        if foreign:
+            warn("fonts_foreign", f"fonts of another OS are visible: {', '.join(foreign)}")
+
+    if fp.get("widevine") is False:
+        warn(
+            "widevine",
+            "no Widevine (requestMediaKeySystemAccess fails); Chrome has it, so DRM sites "
+            "cannot play and the browser reads as not genuine Chrome",
+        )
+
+
+def _renderer_of(fp: dict[str, Any]) -> str:
+    return str((fp.get("webgl") or {}).get("renderer", ""))
 
 
 _VERSION_IN_UA = re.compile(r"Chrome/(\d+)")

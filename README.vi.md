@@ -176,15 +176,18 @@ MCP **không** có tool xóa profile, để AI không thể vô tình xóa cooki
 
 Ngoài Camoufox (Firefox), profile có thể chạy trên engine **Chrome**: một bản Chromium đã vá fingerprint ở tầng C++ ([fingerprint-chromium](https://github.com/adryfish/fingerprint-chromium), giấy phép BSD-3). Chọn ở ô **Engine** khi tạo profile; không đổi được sau khi tạo. Bản trình duyệt (~140-190 MB tuỳ hệ điều hành, tải từ GitHub của fingerprint-chromium và kiểm tra SHA-256) được tự tải ở nền ngay khi tạo profile Chrome đầu tiên, hoặc lúc mở profile nếu chưa có; tiến độ hiện trong log. Muốn tải trước bằng tay: `python -m chrome_engine fetch`.
 
-Nên chọn đúng hệ điều hành của máy đang chạy FoxProfile: persona khác hệ điều hành sẽ lộ font của máy, và persona Linux trên Windows/macOS bị từ chối vì WebGL lộ GPU thật. Hỗ trợ Windows x64, macOS Apple Silicon và Linux x64 (hiện ít kiểm thử trên máy thật hơn). Chi tiết và kết quả kiểm thử: [chrome_engine/README.md](chrome_engine/README.md).
+Nên chọn đúng hệ điều hành của máy đang chạy FoxProfile: persona khác hệ điều hành sẽ lộ font, giọng đọc và chi tiết GPU của máy, và persona Linux trên Windows/macOS bị từ chối vì WebGL lộ GPU thật. **Trên máy Mac chỉ dùng persona macOS:** persona Windows trên Mac bị fingerprint.com chấm là máy ảo / thiết bị hiếm. Hỗ trợ Windows x64, macOS Apple Silicon và Linux x64 (hiện ít kiểm thử trên máy thật hơn). Chi tiết và kết quả kiểm thử: [chrome_engine/README.md](chrome_engine/README.md).
 
-Giới hạn đã biết:
+Giới hạn đã biết (danh sách đầy đủ kèm số đo ở [chrome_engine/README.md](chrome_engine/README.md)):
 
-- **Font lấy từ máy.** Persona khác hệ điều hành sẽ hiện font của máy, vì vậy persona nên dùng đúng hệ điều hành của máy. Trên máy macOS, persona Windows còn có scrollbar overlay 0px.
-- **Cửa sổ hiện trên màn hình báo kích thước màn hình thật.** fingerprint-chromium 148 bỏ qua các switch giả kích thước màn hình, nên các profile trên cùng một máy có chung kích thước màn hình; trình duyệt chạy ẩn (headless) báo 1920x1080.
+- **Font, giọng đọc và chi tiết GPU lấy từ máy.** Persona khác hệ điều hành sẽ hiện chúng (danh sách font, 190 giọng macOS, WebGPU `apple`/`metal-3`, tham số WebGL), vì vậy persona nên dùng đúng hệ điều hành của máy. Trên máy macOS, persona Windows còn có scrollbar overlay 0px.
+- **Các profile dùng chung IP có thể bị nối với nhau.** Khoảng chục giá trị lấy thẳng từ máy và giống hệt giữa các profile (tham số WebGL, WebGPU, giọng đọc, phần cứng âm thanh, pin, màn hình khi có cửa sổ). Khi thử, bản demo của fingerprint.com gán cùng một Visitor ID cho hai profile khác seed dùng chung một IP. **Mỗi profile nên có proxy riêng.**
+- **`measureText()` của canvas trả độ rộng ≈ 0 px** trong bản build fingerprint-chromium (lỗi của bản fork; CreepJS hiện ra, và trang vẽ chữ lên canvas hiển thị sai). `python -m chrome_engine probe` báo các giới hạn này ở mức cảnh báo.
+- **Cửa sổ hiện trên màn hình báo màn hình thật.** fingerprint-chromium 148 bỏ qua các switch giả kích thước màn hình khi có cửa sổ, nên các profile trên cùng một máy có chung kích thước màn hình (persona macOS vẫn báo tỉ lệ pixel 2). Persona macOS chạy ẩn (headless) có màn hình kiểu MacBook riêng; các persona khác báo 1920x1080.
 - **Không có Widevine.** Bản build dựa trên ungoogled-chromium nên video có DRM (các dịch vụ streaming) không phát được, và trang web kiểm tra được điều này.
 - **Chậm hơn Chrome hiện hành vài phiên bản.** FoxProfile ghim fingerprint-chromium 148 vì bản 150 bị crash khi trang vẽ emoji lên canvas.
 - **WebRTC khi có proxy không gửi UDP**, giống chính sách của extension WebRTC Leak Prevent: không lộ địa chỉ nào, nhưng cuộc gọi WebRTC chỉ chạy được qua TURN server dùng TCP.
+- **Proxy bridge chỉ mở cho trình duyệt, chưa phải rào bảo mật.** Chromium không gửi được mật khẩu cho bridge loopback, nên bridge chỉ nhận kết nối do runner của FoxProfile hoặc tiến trình con (trình duyệt) mở. Việc đó ngăn chương trình khác mượn proxy của profile đang chạy; nó không chặn được mã chạy cùng tài khoản người dùng.
 
 ## Cookie và fingerprint
 

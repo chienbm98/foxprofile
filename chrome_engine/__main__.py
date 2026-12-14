@@ -90,10 +90,15 @@ async def _probe_and_check(args: argparse.Namespace) -> int:
     print(f"persona: {engine.persona}", file=sys.stderr)
     for warning in engine.warnings:
         print(f"warning: {warning}", file=sys.stderr)
-    for issue in issues:
+    for issue in probe.errors(issues):
         print(f"ISSUE {issue}", file=sys.stderr)
-    print(f"{len(issues)} issue(s)", file=sys.stderr)
-    return 1 if issues else 0
+    for issue in probe.warnings(issues):
+        print(f"known limit {issue.code}: {issue.detail}", file=sys.stderr)
+    problems = probe.errors(issues)
+    print(
+        f"{len(problems)} issue(s), {len(probe.warnings(issues))} known limit(s)", file=sys.stderr
+    )
+    return 1 if problems else 0
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from dataclasses import replace
 
 import pytest
 
@@ -16,6 +17,7 @@ from chrome_engine.engine import (
 from chrome_engine.persona import Persona
 
 P = Persona(seed=5, platform="windows", platform_version="15.0.0", hardware_concurrency=8)
+MAC = Persona(seed=5, platform="macos", platform_version="15.6.1", hardware_concurrency=8)
 
 
 def test_build_args_headed():
@@ -26,11 +28,66 @@ def test_build_args_headed():
     assert not any(a.startswith("--proxy-server") for a in args)
 
 
+def _value(args, prefix):
+    found = [a for a in args if a.startswith(prefix)]
+    assert len(found) == 1, found
+    return found[0]
+
+
 def test_build_args_headless_sets_a_real_screen():
-    args = build_args(P, headless=True)
+    args = build_args(P, headless=True, host="windows")
+    # 1920x1080 with the Windows taskbar (40px) off the work area.
+    assert "--window-size=1920,1040" in args
+    assert "--screen-info={0,0 1920x1080 workAreaBottom=40}" in args
+    assert "--start-maximized" not in args
+    assert not any(a.startswith("--force-device-scale-factor") for a in args)
+    assert not any(a.startswith("--use-angle") for a in args)
+
+
+def test_linux_headless_screen_has_no_work_area():
+    linux = Persona(seed=5, platform="linux", platform_version="6.8.0")
+    args = build_args(linux, headless=True, host="linux")
     assert "--window-size=1920,1080" in args
     assert "--screen-info={0,0 1920x1080}" in args
-    assert "--start-maximized" not in args
+
+
+def test_macos_headless_is_retina_with_a_menu_bar():
+    p = replace(MAC, screen_width=1512, screen_height=982, screen_top_inset=37)
+    args = build_args(p, headless=True, host="macos")
+    # --screen-info takes physical pixels: twice the CSS size, work area included.
+    assert "--screen-info={0,0 3024x1964 workAreaTop=74}" in args
+    assert "--window-size=1512,945" in args
+    assert "--force-device-scale-factor=2" in args
+    assert "--use-angle=metal" in args
+
+
+def test_macos_headed_only_forces_the_pixel_ratio():
+    args = build_args(MAC, headless=False, host="macos")
+    assert "--force-device-scale-factor=2" in args
+    assert "--start-maximized" in args
+    assert not any(a.startswith(("--screen-info", "--window-size", "--use-angle")) for a in args)
+
+
+def test_macos_offscreen_keeps_its_window_and_pixel_ratio():
+    args = build_args(MAC, headless="offscreen", host="macos")
+    assert "--window-position=-32000,-32000" in args
+    assert "--force-device-scale-factor=2" in args
+
+
+def test_angle_backend_is_only_set_for_macos_hosts():
+    # A macOS persona on a Windows host is rendered by Direct3D, not Metal.
+    assert not any(
+        a.startswith("--use-angle") for a in build_args(MAC, headless=True, host="windows")
+    )
+    assert "--use-angle=metal" in build_args(P, headless=True, host="macos")
+
+
+def test_old_macos_persona_gets_a_screen_from_its_seed():
+    """A persona saved before the screen fields existed still gets a Retina screen."""
+    args = build_args(MAC, headless=True, host="macos")
+    _value(args, "--screen-info={0,0 ")
+    assert "--force-device-scale-factor=2" in args
+    assert build_args(MAC, headless=True, host="macos") == args
 
 
 def test_build_args_offscreen():
@@ -45,11 +102,103 @@ def test_build_args_proxy_and_extra_come_last():
 
 
 def test_playwright_feature_switch_is_found():
+    """Reads the installed Playwright driver, no browser: a new Playwright that
+    changes how it declares the list turns CI red here instead of leaking the
+    switch to every site."""
     switch = engine_mod.playwright_disabled_features_arg()
-    assert switch is not None, "update the parser for this Playwright version"
+    assert switch is not None, "update parse_disabled_features for this Playwright version"
     assert switch.startswith("--disable-features=")
     assert "ThirdPartyStoragePartitioning" in switch
     assert " " not in switch and '"' not in switch
+    # It is the whole switch: what Playwright builds is "--disable-features=" + the names.
+    names = switch.split("=", 1)[1].split(",")
+    assert len(names) >= 8 and all(n.isidentifier() for n in names)
+
+
+def test_installed_driver_still_builds_the_switch_from_the_parsed_list():
+    from pathlib import Path
+
+    lib = engine_mod._driver_lib()
+    sources = [
+        lib.joinpath(*parts)
+        for parts in engine_mod._DRIVER_SOURCES
+        if lib.joinpath(*parts).is_file()
+    ]
+    assert sources, f"no Playwright switches source under {lib}"
+    assert any(
+        engine_mod.parse_disabled_features(Path(p).read_text("utf-8", "replace")) for p in sources
+    )
+
+
+PLAYWRIGHT_1_53 = """
+const disabledFeatures = (assistantMode) => [
+  // See https://github.com/microsoft/playwright/pull/10380
+  "AcceptCHFrame",
+  // an apostrophe in a comment: it's fine
+  "HttpsUpgrades",
+  /* block comment with a `backtick */
+  "Translate",
+  assistantMode ? "AutomationControlled" : ""
+].filter(Boolean);
+const chromiumSwitches = (assistantMode) => [
+  "--disable-features=" + disabledFeatures(assistantMode).join(","),
+].filter(Boolean);
+"""
+PLAYWRIGHT_1_62 = """
+    disabledFeatures = [
+      // See https://github.com/microsoft/playwright/issues/14047
+      "AvoidUnnecessaryBeforeUnloadCheckSync",
+      "HttpsUpgrades",
+      // Chromium 149 rejects re-applying the `origin` header on a redirect
+      "BlockOriginHeaderModificationOnRedirect",
+      "Translate"
+    ].filter(Boolean);
+    chromiumSwitches = (options) => [
+      "--disable-features=" + disabledFeatures.join(","),
+    ].filter(Boolean);
+"""
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        (PLAYWRIGHT_1_53, "--disable-features=AcceptCHFrame,HttpsUpgrades,Translate"),
+        (
+            PLAYWRIGHT_1_62,
+            "--disable-features=AvoidUnnecessaryBeforeUnloadCheckSync,HttpsUpgrades,"
+            "BlockOriginHeaderModificationOnRedirect,Translate",
+        ),
+        # the list without .filter(Boolean), with single quotes and a function body
+        (
+            "const disabledFeatures = function (x) { return ['A', 'B']; };"
+            " a = '--disable-features=' + disabledFeatures(x).join(',');",
+            "--disable-features=A,B",
+        ),
+    ],
+)
+def test_parse_disabled_features_formats(source, expected):
+    assert engine_mod.parse_disabled_features(source) == expected
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "",
+        "nothing here",
+        # list found but the switch is no longer built from it
+        'const disabledFeatures = ["A"]; x = "--disable-features=B";',
+        # an entry that depends on the environment cannot be reproduced
+        'const disabledFeatures = ["A", process.env.X ? "B" : ""];'
+        ' y = "--disable-features=" + disabledFeatures.join(",");',
+        # an entry that is not a plain literal
+        'const disabledFeatures = ["A", someFunction()];'
+        ' y = "--disable-features=" + disabledFeatures.join(",");',
+        # empty list
+        'const disabledFeatures = [];  y = "--disable-features=" + disabledFeatures.join(",");',
+    ],
+)
+def test_parse_disabled_features_refuses_what_it_cannot_reproduce(source):
+    assert engine_mod.parse_disabled_features(source) is None
 
 
 def test_ignored_args_include_playwright_features(tmp_path):
@@ -57,11 +206,26 @@ def test_ignored_args_include_playwright_features(tmp_path):
     assert engine_mod.playwright_disabled_features_arg() in ignored
 
 
-def test_unparseable_playwright_features_warn(tmp_path, monkeypatch):
+def test_unparseable_playwright_features_are_overridden_not_left_in(tmp_path, monkeypatch):
     monkeypatch.setattr(engine_mod, "playwright_disabled_features_arg", lambda: None)
     eng = ChromeEngine(tmp_path)
     assert eng._ignored_default_args() == list(IGNORED_DEFAULT_ARGS)
-    assert "storage partitioning" in eng.warnings[0]
+    assert eng._features_overridden
+    assert "--disable-features list" in eng.warnings[0]
+
+
+def test_override_switch_is_added_last(tmp_path, monkeypatch):
+    monkeypatch.setattr(engine_mod, "playwright_disabled_features_arg", lambda: None)
+    eng = ChromeEngine(tmp_path / "p", executable=__file__, persona=P, extra_args=["--foo"])
+    _start_until_browser(eng, monkeypatch)
+    # Chromium keeps the last of a repeated switch, and Playwright's come before ours.
+    assert eng.args[-1] == "--disable-features="
+
+
+def test_no_override_when_the_list_is_removed(tmp_path, monkeypatch):
+    eng = ChromeEngine(tmp_path / "p", executable=__file__, persona=P)
+    _start_until_browser(eng, monkeypatch)
+    assert not any(a.startswith("--disable-features") for a in eng.args)
 
 
 def test_ignored_defaults_cover_page_visible_switches():
@@ -72,6 +236,9 @@ def test_ignored_defaults_cover_page_visible_switches():
         "--force-color-profile=srgb",
         "--disable-back-forward-cache",
         "--no-sandbox",
+        # macOS: the empty ANGLE backend that turns the headless GPU off
+        "--use-angle",
+        "--enable-use-zoom-for-dsf=false",
     ):
         assert switch in IGNORED_DEFAULT_ARGS
 
@@ -268,16 +435,31 @@ def _start_until_browser(eng, monkeypatch):
 def test_geo_locale_is_kept_across_launches(tmp_path, monkeypatch):
     from chrome_engine.geo import ExitGeo
 
-    picks = iter(["es-US", "en-US"])
+    # India has no dominant language, so the first draw stands and is then kept.
+    picks = iter(["hi-IN", "en-IN"])
     monkeypatch.setattr(
         engine_mod,
         "lookup",
-        lambda url: ExitGeo("203.0.113.5", "America/Chicago", next(picks), country="US"),
+        lambda url: ExitGeo("203.0.113.5", "Asia/Kolkata", next(picks), country="IN"),
     )
     locales = []
     for _ in range(2):
         eng = ChromeEngine(tmp_path / "p", executable=__file__, proxy="http://127.0.0.1:9")
         _start_until_browser(eng, monkeypatch)
         locales.append(eng.persona.locale)
-    assert locales == ["es-US", "es-US"]
-    assert "--lang=es-US" in eng.args
+    assert locales == ["hi-IN", "hi-IN"]
+    assert "--lang=hi-IN" in eng.args
+
+
+def test_us_exit_ip_gets_en_us_even_when_the_draw_says_spanish(tmp_path, monkeypatch):
+    from chrome_engine.geo import ExitGeo
+
+    monkeypatch.setattr(
+        engine_mod,
+        "lookup",
+        lambda url: ExitGeo("203.0.113.5", "America/Chicago", "es-US", country="US"),
+    )
+    eng = ChromeEngine(tmp_path / "p", executable=__file__, proxy="http://127.0.0.1:9")
+    _start_until_browser(eng, monkeypatch)
+    assert eng.persona.locale == "en-US"
+    assert "--lang=en-US" in eng.args
