@@ -1,4 +1,4 @@
-flet>=1.1.2
+flet>=1.1.4
 # camoufox 0.5.11 is a shim over camoucore: different module layout, telemetry on by default.
 camoufox[geoip]>=0.5.9,<0.5.11
 # chrome_engine drives Playwright directly; camoufox caps it below 1.63. The engine
