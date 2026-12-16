@@ -3,7 +3,7 @@ flet>=1.1.2
 camoufox[geoip]>=0.5.9,<0.5.11
 # chrome_engine drives Playwright directly; camoufox caps it below 1.63. The engine
 # reads Playwright's launch switches from its driver and tests fail if the format changes.
-playwright>=1.53,<1.63
+playwright>=1.66.0,<1.67
 # chrome_engine: tells which process opened a loopback proxy-bridge connection.
 psutil>=5.9
 python-dotenv>=1.0.0
